@@ -1,4 +1,4 @@
-// Minimal WebRTC Signaling Server with clean room re-entry and reconnect handling.
+// Minimal WebRTC Signaling Server with clean room teardown, leave handling, and heartbeat.
 const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 8080;
@@ -17,10 +17,37 @@ function send(ws, obj) {
 function otherRole(role) {
     return role === 'host' ? 'controller' : 'host';
 }
-// signaling-server/server.js
+
+function cleanupClientFromRoom(ws, code, role) {
+    if (!code || !role || !rooms.has(code)) return;
+
+    const room = rooms.get(code);
+    if (room[role] === ws) {
+        room[role] = null;
+        console.log(`[Signaling] ${role} removed from room: ${code}`);
+
+        // Notify the remaining peer that the other side disconnected
+        const peer = room[otherRole(role)];
+        if (peer && peer.readyState === WebSocket.OPEN) {
+            send(peer, { type: 'peer-left' });
+        }
+    }
+
+    // Delete the room completely once both host and controller are gone
+    if (!room.host && !room.controller) {
+        rooms.delete(code);
+        console.log(`[Signaling] Room deleted: ${code}`);
+    }
+}
+
 wss.on('connection', (ws) => {
     let joinedCode = null;
     let joinedRole = null;
+    ws.isAlive = true;
+
+    ws.on('pong', () => {
+        ws.isAlive = true;
+    });
 
     ws.on('message', (raw) => {
         let msg;
@@ -30,36 +57,49 @@ wss.on('connection', (ws) => {
             return;
         }
 
-        // Handle both 'join' and 'connect'
-       // signaling-server/server.js
-if (msg.type === 'join' || msg.type === 'register-host') {
-    const { code, role } = msg;
-    if (!code || !role) return;
+        // Handle explicit room leave sent by client before disconnect/switch
+        if (msg.type === 'leave') {
+            cleanupClientFromRoom(ws, joinedCode || msg.code, joinedRole || msg.role);
+            joinedCode = null;
+            joinedRole = null;
+            return;
+        }
 
-    if (!rooms.has(code)) {
-        rooms.set(code, { host: null, controller: null });
-    }
-    const room = rooms.get(code);
+        // Handle room join / host registration
+        if (msg.type === 'join' || msg.type === 'register-host') {
+            const { code, role } = msg;
+            if (!code || !role) return;
 
-    // Overwrite socket for this role
-    room[role] = ws;
-    joinedCode = code;
-    joinedRole = role;
+            // Leave any previous room this socket was occupying
+            if (joinedCode && (joinedCode !== code || joinedRole !== role)) {
+                cleanupClientFromRoom(ws, joinedCode, joinedRole);
+            }
 
-    console.log(`[Signaling] ${role} joined room: ${code}`);
+            if (!rooms.has(code)) {
+                rooms.set(code, { host: null, controller: null });
+            }
+            const room = rooms.get(code);
 
-    const other = role === 'host' ? 'controller' : 'host';
-    const peer = room[other];
+            // Terminate stale socket if an older socket is still lingering for this role
+            if (room[role] && room[role] !== ws && room[role].readyState === WebSocket.OPEN) {
+                console.log(`[Signaling] Closing stale ${role} socket in room: ${code}`);
+                room[role].terminate();
+            }
 
-    // If both peers are active, ALWAYS trigger negotiation
-    if (peer && peer.readyState === WebSocket.OPEN) {
-        console.log(`[Signaling] Triggering WebRTC negotiation for room: ${code}`);
-        // Notify both sides so host creates a fresh WebRTC offer
-        send(room.host, { type: 'peer-joined' });
-        send(room.controller, { type: 'peer-joined' });
-    }
-    return;
-}
+            room[role] = ws;
+            joinedCode = code;
+            joinedRole = role;
+
+            console.log(`[Signaling] ${role} joined room: ${code}`);
+
+            const peer = room[otherRole(role)];
+            if (peer && peer.readyState === WebSocket.OPEN) {
+                console.log(`[Signaling] Triggering WebRTC negotiation for room: ${code}`);
+                send(room.host, { type: 'peer-joined' });
+                send(room.controller, { type: 'peer-joined' });
+            }
+            return;
+        }
 
         // Controller connection request
         if (msg.type === 'connect') {
@@ -77,7 +117,7 @@ if (msg.type === 'join' || msg.type === 'register-host') {
             return;
         }
 
-        // Relay SDP / Candidates
+        // Relay SDP / ICE Candidates
         if (!joinedCode || !joinedRole) return;
         const room = rooms.get(joinedCode);
         if (!room) return;
@@ -88,16 +128,31 @@ if (msg.type === 'join' || msg.type === 'register-host') {
     });
 
     ws.on('close', () => {
-        if (joinedCode && rooms.has(joinedCode)) {
-            const room = rooms.get(joinedCode);
-            if (room[joinedRole] === ws) {
-                room[joinedRole] = null;
-            }
-            if (!room.host && !room.controller) {
-                rooms.delete(joinedCode);
-            }
-        }
+        cleanupClientFromRoom(ws, joinedCode, joinedRole);
+        joinedCode = null;
+        joinedRole = null;
     });
+
+    ws.on('error', () => {
+        cleanupClientFromRoom(ws, joinedCode, joinedRole);
+        joinedCode = null;
+        joinedRole = null;
+    });
+});
+
+// Ping all clients every 15 seconds to detect and clean up dead/crashed connections
+const heartbeatInterval = setInterval(() => {
+    wss.clients.forEach((ws) => {
+        if (ws.isAlive === false) {
+            return ws.terminate();
+        }
+        ws.isAlive = false;
+        ws.ping();
+    });
+}, 15000);
+
+wss.on('close', () => {
+    clearInterval(heartbeatInterval);
 });
 
 console.log(`Signaling server listening on port ${PORT}`);
