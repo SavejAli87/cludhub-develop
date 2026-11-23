@@ -85,6 +85,12 @@ wss.on('connection', (ws) => {
                 console.log(`[Signaling] Closing stale ${role} socket in room: ${code}`);
                 room[role].terminate();
             }
+			
+			// Prevent an accidental duplicate host from overwriting an already-connected live host
+    if (role === 'host' && room.host && room.host !== ws && room.host.readyState === WebSocket.OPEN) {
+        console.log(`[Signaling] Replacing existing host socket in room: ${code}`);
+        room.host.terminate();
+    }
 
             room[role] = ws;
             joinedCode = code;
