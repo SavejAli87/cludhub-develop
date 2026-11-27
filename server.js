@@ -1,11 +1,11 @@
-// Multi-session WebRTC Signaling Server with live device presence
+// Multi-session WebRTC Signaling Server with live device presence & routed SDP/ICE
 const WebSocket = require('ws');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8080;
 const wss = new WebSocket.Server({ port: PORT });
 
-// code -> { host: WebSocket | null, controllers: Map<clientId, WebSocket> }
+// code -> { host: WebSocket | null, controllers: Map<clientId, WebSocket>, lastControllerId: string | null }
 const rooms = new Map();
 
 // code -> Set<WebSocket> (controllers watching online/offline status of this code)
@@ -37,6 +37,11 @@ function removeControllerFromRoom(ws, code) {
     const room = rooms.get(code);
     if (room.controllers.delete(ws.clientId)) {
         console.log(`[Signaling] controller ${ws.clientId} left room: ${code}`);
+        if (room.lastControllerId === ws.clientId) {
+            room.lastControllerId = room.controllers.size > 0
+                ? [...room.controllers.keys()].pop()
+                : null;
+        }
         if (room.host && room.host.readyState === WebSocket.OPEN) {
             send(room.host, { type: 'peer-left', code, peerId: ws.clientId });
         }
@@ -83,7 +88,6 @@ wss.on('connection', (ws) => {
 
         // 1. Subscribe to live online/offline status of saved devices
         if (msg.type === 'subscribe-devices' && Array.isArray(msg.codes)) {
-            // Unsubscribe old list
             for (const oldCode of ws.subscribedCodes) {
                 const set = statusSubscribers.get(oldCode);
                 if (set) {
@@ -129,7 +133,7 @@ wss.on('connection', (ws) => {
             if (!code || !role) return;
 
             if (!rooms.has(code)) {
-                rooms.set(code, { host: null, controllers: new Map() });
+                rooms.set(code, { host: null, controllers: new Map(), lastControllerId: null });
             }
             const room = rooms.get(code);
 
@@ -146,18 +150,18 @@ wss.on('connection', (ws) => {
                 console.log(`[Signaling] host joined room: ${code}`);
                 broadcastDeviceStatus(code, true);
 
-                // Notify any waiting controllers in this room
                 for (const [ctrlId, ctrlWs] of room.controllers.entries()) {
                     if (ctrlWs.readyState === WebSocket.OPEN) {
+                        room.lastControllerId = ctrlId;
                         send(room.host, { type: 'peer-joined', code, peerId: ctrlId });
                         send(ctrlWs, { type: 'peer-joined', code, peerId: ctrlId });
                     }
                 }
             } else {
-                // Controller can join MULTIPLE rooms simultaneously without leaving previous ones!
                 room.controllers.set(ws.clientId, ws);
+                room.lastControllerId = ws.clientId;
                 ws.joinedRooms.add(code);
-                console.log(`[Signaling] controller ${ws.clientId} joined room: ${code} (total active: ${ws.joinedRooms.size})`);
+                console.log(`[Signaling] controller ${ws.clientId} joined room: ${code} (active rooms: ${ws.joinedRooms.size})`);
 
                 if (room.host && room.host.readyState === WebSocket.OPEN) {
                     send(room.host, { type: 'peer-joined', code, peerId: ws.clientId });
@@ -169,21 +173,22 @@ wss.on('connection', (ws) => {
             return;
         }
 
-        // 4. Relay SDP / ICE Candidates routed by `code` (and `targetId` for host -> specific controller)
+        // 4. Relay SDP / ICE Candidates
         const code = msg.code || ws.hostedCode || (ws.joinedRooms.size === 1 ? [...ws.joinedRooms][0] : null);
         if (!code || !rooms.has(code)) return;
         const room = rooms.get(code);
 
         if (ws.hostedCode === code) {
-            // Host -> Controller (route to targetId if specified, else latest controller)
-            const target = msg.targetId
-                ? room.controllers.get(msg.targetId)
-                : [...room.controllers.values()].pop();
+            // Host -> Controller: route to targetId, or lastControllerId, or the only connected controller
+            const targetId = msg.targetId || room.lastControllerId;
+            const target = (targetId && room.controllers.get(targetId))
+                || [...room.controllers.values()].pop();
             if (target && target.readyState === WebSocket.OPEN) {
                 send(target, { ...msg, code });
             }
         } else if (room.controllers.has(ws.clientId)) {
-            // Controller -> Host (tag with fromId so host knows which controller sent it)
+            // Controller -> Host: update lastControllerId so host's immediate reply routes back here
+            room.lastControllerId = ws.clientId;
             if (room.host && room.host.readyState === WebSocket.OPEN) {
                 send(room.host, { ...msg, code, fromId: ws.clientId });
             }
